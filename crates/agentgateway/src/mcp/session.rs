@@ -474,7 +474,14 @@ impl Session {
 			Err(UpstreamError::Unavailable(message)) if req_id.is_some() && downstream_modern => {
 				Err(mcp::Error::Unavailable(req_id, message).into())
 			},
-			// TODO: this is too broad. We have a big tangle of errors to untangle though
+			// Upstream connectivity failures are retriable (503), not generic server errors (500).
+			Err(
+				e @ (UpstreamError::Send
+				| UpstreamError::Recv
+				| UpstreamError::StdioShutdown
+				| UpstreamError::Stdio(_)
+				| UpstreamError::ServiceError(_)),
+			) => Err(mcp::Error::Unavailable(req_id, e.to_string()).into()),
 			Err(e) => Err(mcp::Error::SendError(req_id, e.to_string()).into()),
 		}
 	}
