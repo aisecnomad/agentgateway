@@ -350,7 +350,7 @@ fn collect_headers(
 // mcpGuardrails authorization outcomes that have no standard JSON-RPC/MCP code map to
 // application-defined codes in the server-error range (-32000..=-32099).
 // -32002 is intentionally skipped: rmcp assigns it to RESOURCE_NOT_FOUND.
-pub(super) const PERMISSION_DENIED: ErrorCode = ErrorCode(-32001);
+pub(in crate::mcp) const PERMISSION_DENIED: ErrorCode = ErrorCode(-32001);
 
 fn translate_error(method: &str, backends: &[String], e: AuthorizationError) -> ErrorData {
 	use wire::authorization_error::Code as C;
