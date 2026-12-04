@@ -41,6 +41,7 @@ mod expression;
 pub mod methods;
 pub mod phase;
 
+pub(in crate::mcp) use client::PERMISSION_DENIED;
 pub use phase::Phase;
 
 /// Request params the request-phase hook can inspect and rewrite.

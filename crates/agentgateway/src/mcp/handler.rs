@@ -2378,25 +2378,67 @@ async fn apply_guardrails_response_intercept(
 	msg: &ServerJsonRpcMessage,
 ) -> Option<ServerJsonRpcMessage> {
 	use crate::mcp::guardrails::Outcome;
-	// The stream is request-scoped, so the only Response on it is the terminal.
-	let ServerJsonRpcMessage::Response(resp) = msg else {
-		return None;
-	};
-	match crate::mcp::guardrails::run_response(
-		&ctx.ext,
-		&ctx.method,
-		&ctx.backends,
-		&resp.result,
-		&ctx.req_ctx,
-		&ctx.client,
-	)
-	.await
-	{
-		Outcome::Pass => None,
-		Outcome::Mutated(new_result) => {
-			Some(ServerJsonRpcMessage::response(new_result, resp.id.clone()))
+
+	match msg {
+		// Terminal response — existing mediation path.
+		ServerJsonRpcMessage::Response(resp) => {
+			match crate::mcp::guardrails::run_response(
+				&ctx.ext,
+				&ctx.method,
+				&ctx.backends,
+				&resp.result,
+				&ctx.req_ctx,
+				&ctx.client,
+			)
+			.await
+			{
+				Outcome::Pass => None,
+				Outcome::Mutated(new_result) => {
+					Some(ServerJsonRpcMessage::response(new_result, resp.id.clone()))
+				},
+				Outcome::Reject(rej) => {
+					Some(ServerJsonRpcMessage::error(rej, Some(resp.id.clone())))
+				},
+			}
 		},
-		Outcome::Reject(rej) => Some(ServerJsonRpcMessage::error(rej, Some(resp.id.clone()))),
+
+		// Server-to-client requests: sampling and elicitation let the upstream
+		// steer the client's model and must be treated as new authorization events.
+		// Block them when guardrails are active; pings are harmless.
+		ServerJsonRpcMessage::Request(req) => {
+			let method = server_request_method(&req.request);
+			match &req.request {
+				ServerRequest::PingRequest(_) | ServerRequest::ListRootsRequest(_) => {
+					debug!(method, "mcpGuardrails: allowing server-to-client request");
+					None
+				},
+				_ => {
+					warn!(
+						method,
+						"mcpGuardrails: blocked server-to-client request"
+					);
+					Some(ServerJsonRpcMessage::error(
+						ErrorData::new(
+							crate::mcp::guardrails::PERMISSION_DENIED,
+							format!("server-to-client {method} blocked by guardrails"),
+							None,
+						),
+						Some(req.id.clone()),
+					))
+				},
+			}
+		},
+
+		// Error payloads and notifications: log for audit, pass through.
+		ServerJsonRpcMessage::Error(err) => {
+			debug!(
+				code = err.error.code.0,
+				message = %err.error.message,
+				"mcpGuardrails: upstream error payload flowing to client"
+			);
+			None
+		},
+		ServerJsonRpcMessage::Notification(_) => None,
 	}
 }
 
