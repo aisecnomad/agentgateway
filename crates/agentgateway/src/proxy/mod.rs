@@ -700,6 +700,11 @@ impl ProxyError {
 		{
 			hm.extend(headers.as_ref().clone());
 		}
+		if let ProxyError::MCP(mcp::Error::Unavailable(_, _)) = &this
+			&& let Some(hm) = rb.headers_mut()
+		{
+			hm.insert(::http::header::RETRY_AFTER, HeaderValue::from_static("5"));
+		}
 		if let ProxyError::SubstrateIngressFailed(_, _, Some(reason)) = &this
 			&& let Ok(value) = HeaderValue::try_from(reason.as_str())
 			&& let Some(hm) = rb.headers_mut()
@@ -1361,5 +1366,58 @@ mod tests {
 
 		assert_eq!(err.external_message(), "connection refused");
 		assert!(err.to_string().contains("connection refused"));
+	}
+
+	#[test]
+	fn mcp_unavailable_is_503_with_retry_after() {
+		let err =
+			ProxyError::MCP(mcp::Error::Unavailable(None, "upstream closed on send".into()));
+		assert_eq!(err.http_status(), StatusCode::SERVICE_UNAVAILABLE);
+
+		let resp = err.into_response_with_grpc(false);
+		assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(
+			resp.headers().get(::http::header::RETRY_AFTER).unwrap(),
+			"5"
+		);
+	}
+
+	#[test]
+	fn mcp_send_error_is_500_without_retry_after() {
+		let err = ProxyError::MCP(mcp::Error::SendError(None, "unknown".into()));
+		assert_eq!(err.http_status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+		let resp = err.into_response_with_grpc(false);
+		assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+		assert!(resp.headers().get(::http::header::RETRY_AFTER).is_none());
+	}
+
+	#[test]
+	fn mcp_authorization_is_400_not_403() {
+		let id = rmcp::model::RequestId::Number(1);
+		let err = ProxyError::MCP(mcp::Error::Authorization(
+			id,
+			"tool".into(),
+			"secret_tool".into(),
+		));
+		// Intentionally 400, not 403, to prevent resource-existence probing.
+		assert_eq!(err.http_status(), StatusCode::BAD_REQUEST);
+	}
+
+	#[test]
+	fn mcp_guardrails_rejection_is_200_with_jsonrpc_error() {
+		let id = rmcp::model::RequestId::Number(2);
+		let rej = rmcp::ErrorData::new(
+			rmcp::model::ErrorCode(-32001),
+			"policy denied",
+			None,
+		);
+		let err = ProxyError::MCP(mcp::Error::McpGuardrails {
+			request_id: id,
+			rej,
+			was_tool_call: false,
+			downstream_modern: true,
+		});
+		assert_eq!(err.http_status(), StatusCode::OK);
 	}
 }
