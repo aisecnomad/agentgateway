@@ -336,6 +336,11 @@ pub struct BackendConfig {
 	#[serde(skip)]
 	#[cfg_attr(feature = "schema", schemars(skip))]
 	dynamic_backend_blocked_cidrs: Vec<ipnet::IpNet>,
+	/// Peer credential policy for Unix domain socket connections.
+	/// When set, the gateway verifies the peer's uid after connecting.
+	#[serde(skip)]
+	#[cfg_attr(feature = "schema", schemars(skip))]
+	pub peer_credential_policy: transport::peer_cred::PeerCredentialPolicy,
 }
 
 #[apply(schema!)]
@@ -389,6 +394,7 @@ impl Default for BackendConfig {
 			h2_keepalive_timeout: defaults::h2_keepalive_timeout(),
 			allow_dynamic_loopback: false,
 			dynamic_backend_blocked_cidrs: defaults::dynamic_backend_blocked_cidrs(),
+			peer_credential_policy: Default::default(),
 		}
 	}
 }
