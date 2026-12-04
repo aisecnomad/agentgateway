@@ -339,20 +339,15 @@ async fn apply_request_policies(
 
 	rp.buffer = pol.buffer.apply("buffer", c, l, req, rp.headers()).await?;
 
-	// ExtProc uses RequestPolicy for conditional selection and CEL registration only.
-	// The selected config is built into per-request state, which must be retained for
-	// the response mutation phase instead of applying ExtProc directly.
+	// ExtProc conditional selection and CEL registration. The selected config is built
+	// into per-request state for the response mutation phase.
+	// Request mutation is deferred: for AI requests it runs after provider translation
+	// in make_backend_call so the Engine authorizes the post-translation payload;
+	// for non-AI requests the caller runs it immediately after this function returns.
 	rp.ext_proc = pol
 		.ext_proc
 		.select("ext proc", req)
 		.map(|p| p.build(c.clone()));
-	if let Some(x) = rp.ext_proc.as_mut() {
-		x.mutate_request(req)
-			.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
-			.boxed()
-			.await?;
-		dtrace::snapshot!(Request, "ext proc", &req);
-	}
 
 	rp.transformation = pol
 		.transformation
@@ -1115,6 +1110,20 @@ impl HTTPProxy {
 		let route_retry = mcp::maybe_convert_mcp_error(route_retry, request_protocol, &mut req).await;
 		let route_retry = route_retry.snapshot_on_err(log, &mut req)?;
 		dtrace::snapshot!(Request, "route policies", &req);
+
+		// For non-AI requests, run ext_proc request mutation now (no provider translation
+		// ahead). For AI requests it is deferred to after translation in make_backend_call.
+		if request_protocol != RequestProtocol::AI {
+			if let Some(x) = response_policies.ext_proc.as_mut() {
+				x.mutate_request(&mut req)
+					.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
+					.boxed()
+					.await
+					.snapshot_on_err(log, &mut req)?;
+				dtrace::snapshot!(Request, "ext proc", &req);
+			}
+		}
+
 		// With no explicit retry policy, Substrate only retries stale actor assignments.
 		let substrate_default_retry = !explicit_route_retry
 			&& req
@@ -3198,6 +3207,16 @@ async fn make_backend_call(
 		log.add(|l| l.endpoint = Some(backend_call.target.clone()));
 		llm.provider.strip_browser_cors_headers(&mut req);
 		apply_auto_hostname(&mut req, &backend_call.target)?;
+		// Deferred ext_proc for AI requests: the Engine authorizes the post-translation
+		// payload so the bytes it inspects match what reaches the backend. Runs before
+		// late backend auth so any Engine mutation precedes request signing.
+		if let Some(x) = response_policies.ext_proc.as_mut() {
+			x.mutate_request(&mut req)
+				.assert_size::<{ EXT_PROC_REQUEST_FUTURE_SIZE }>()
+				.boxed()
+				.await?;
+			dtrace::snapshot!(Request, "ext proc (post-translation)", &req);
+		}
 		// Some auth types (AWS) need to be applied after all request processing
 		auth::apply_late_backend_auth(
 			&inputs.upstream,
@@ -4002,9 +4021,9 @@ mod tests {
 	use wiremock::{Mock, ResponseTemplate};
 
 	use super::{
-		SpiffeBackendTLS, apply_auto_hostname, apply_llm_request_policies,
-		evaluate_dynamic_backend_target, hop_by_hop_headers, resolved_workload_target_hostname,
-		select_service_target_port, spiffe_backend_alpns,
+		RequestProtocol, SpiffeBackendTLS, apply_auto_hostname, apply_llm_request_policies,
+		classify_request_protocol, evaluate_dynamic_backend_target, hop_by_hop_headers,
+		resolved_workload_target_hostname, select_service_target_port, spiffe_backend_alpns,
 	};
 
 	#[test]
@@ -4677,6 +4696,43 @@ mod tests {
 				.filter(|r| r.headers.get("x-retry-attempt").is_some_and(|v| v == "1"))
 				.count(),
 			1
+		);
+	}
+
+	// --- Gap 4: ext_proc ordering tests ---
+
+	#[test]
+	fn classify_llm_router_backend_as_ai() {
+		let req = ::http::Request::builder()
+			.method(Method::POST)
+			.uri("http://backend/v1/chat/completions")
+			.body(http::Body::empty())
+			.unwrap();
+		let router = crate::llm::model_router::ModelRouter::new(vec![], vec![]);
+		let name = crate::types::agent::ResourceName {
+			name: "test".into(),
+			namespace: "default".into(),
+			kind: None,
+		};
+		let backend = Backend::LLMRouter(name, Arc::new(router));
+		assert_eq!(
+			classify_request_protocol(&req, &backend),
+			RequestProtocol::AI,
+			"LLMRouter backends must classify as AI so ext_proc is deferred to after provider translation"
+		);
+	}
+
+	#[test]
+	fn classify_ai_protocol_is_not_http() {
+		assert_ne!(
+			RequestProtocol::AI,
+			RequestProtocol::Http,
+			"AI and Http must be distinct so the pipeline defers ext_proc only for AI"
+		);
+		assert_ne!(
+			RequestProtocol::AI,
+			RequestProtocol::Mcp,
+			"AI and Mcp must be distinct"
 		);
 	}
 }
