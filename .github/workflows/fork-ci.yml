@@ -1,0 +1,105 @@
+# GitHub Actions workflow for the agentgateway thin fork.
+# Copy this to .github/workflows/fork-ci.yml in the fork repository.
+name: Fork CI
+on:
+  push:
+    branches: ['tatarusgate/*']
+    tags: ['tatarusgate-*']
+  pull_request:
+    branches: ['tatarusgate/*']
+permissions: {}
+concurrency:
+  group: fork-ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  upstream-tests:
+    name: Upstream test suite (no regression)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo clippy --workspace -- -D warnings
+
+  patch-budget:
+    name: Patch budget (20 files max)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Count changed files against upstream
+        run: |
+          set -euo pipefail
+          # Find the merge-base with the upstream tag this branch is based on.
+          # The branch name encodes this, or we diff against the latest upstream tag.
+          upstream_tag=$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || echo "")
+          if [[ -z "$upstream_tag" ]]; then
+            echo "No upstream tag found in history. Counting all files."
+            count=$(git diff --name-only HEAD~1 HEAD | wc -l)
+          else
+            count=$(git diff --name-only "$upstream_tag"..HEAD | wc -l)
+          fi
+          echo "Files changed from upstream: $count"
+          if [[ "$count" -gt 20 ]]; then
+            echo "::error::Patch budget exceeded: $count files changed (limit: 20)"
+            exit 1
+          fi
+
+  gap-tests:
+    name: TatarusGate gap conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run gap conformance tests
+        run: |
+          set -euo pipefail
+          if [[ -d tests/tatarusgate ]]; then
+            cargo test --test '*' -- tatarusgate
+          else
+            echo "No TatarusGate conformance tests yet. Skipping."
+          fi
+
+  release:
+    name: Build release binary
+    if: startsWith(github.ref, 'refs/tags/tatarusgate-')
+    needs: [upstream-tests, patch-budget, gap-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --bin agentgateway
+      - name: Compute SHA-256
+        id: sha
+        run: |
+          sha256sum target/release/agentgateway | tee sha256.txt
+          echo "sha256=$(cut -d' ' -f1 sha256.txt)" >> "$GITHUB_OUTPUT"
+      - name: Upload binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agentgateway-linux-amd64
+          path: |
+            target/release/agentgateway
+            sha256.txt
+          if-no-files-found: error
