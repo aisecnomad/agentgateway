@@ -365,6 +365,7 @@ impl Socket {
 		let res = tokio::time::timeout(cfg.connect_timeout, UnixStream::connect(path))
 			.await
 			.map_err(|to| io::Error::new(io::ErrorKind::TimedOut, to))??;
+		crate::transport::peer_cred::verify_peer_credentials(&res, &cfg.peer_credential_policy)?;
 		Socket::from_unix(res)
 	}
 	#[cfg(not(unix))]
