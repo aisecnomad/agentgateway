@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use rmcp::model::RequestMetaObject;
+use sha2::Digest as _;
 
 use crate::mcp::upstream::IncomingRequestContext;
 use crate::proxy::httpproxy::PolicyClient;
@@ -248,6 +249,12 @@ pub(crate) struct MCPBody<'a, T> {
 	pub updated: Option<T>,
 	pub wire: Option<bytes::Bytes>,
 
+	/// SHA-256 of the wire bytes the last remote (Engine) processor authorized.
+	/// Set after a remote mutation; cleared when a CEL expression processor rewrites
+	/// the body (since that is an intentional local transform). At the end of the
+	/// processor chain, if set, the proxy verifies the round-trip is faithful.
+	pub authorized_digest: Option<[u8; 32]>,
+
 	/// Fanout requests have no rewritable body, but may still carry request metadata.
 	meta: Option<&'a RequestMetaObject>,
 	value: OnceLock<Result<::cel::Value<'static>, ::cel::SerializationError>>,
@@ -259,6 +266,7 @@ impl<'a, T: serde::Serialize> MCPBody<'a, T> {
 			original: body,
 			updated: None,
 			wire: None,
+			authorized_digest: None,
 			meta: None,
 			value: OnceLock::new(),
 		}
@@ -393,6 +401,39 @@ impl Processor {
 	}
 }
 
+/// Verify that re-serializing the final parsed body produces bytes identical to what
+/// the last remote (Engine) processor authorized. If the digest was cleared by a
+/// subsequent CEL transform, or if no remote mutation occurred, this is a no-op.
+fn verify_mutation_digest<T: serde::Serialize>(body: &MCPBody<'_, T>) -> Result<(), rmcp::model::ErrorData> {
+	let Some(authorized) = body.authorized_digest else {
+		return Ok(());
+	};
+	let Some(parsed) = body.parsed() else {
+		return Ok(());
+	};
+	let reserialized = match serde_json::to_vec(parsed) {
+		Ok(v) => v,
+		Err(e) => {
+			tracing::warn!(error = %e, "mcpGuardrails: mutation digest: serialization failed");
+			return Err(rmcp::model::ErrorData::internal_error("mutation digest check failed", None));
+		},
+	};
+	let actual: [u8; 32] = sha2::Sha256::digest(&reserialized).into();
+	if actual != authorized {
+		tracing::warn!(
+			authorized = hex::encode(authorized),
+			actual = hex::encode(actual),
+			"mcpGuardrails: mutation digest mismatch — re-serialized bytes differ from Engine-authorized bytes"
+		);
+		return Err(rmcp::model::ErrorData::new(
+			client::PERMISSION_DENIED,
+			"mutation_digest_mismatch: forwarded bytes differ from Engine-authorized bytes",
+			None,
+		));
+	}
+	Ok(())
+}
+
 /// Processors fire in order. CEL borrows the current parsed params; only remote
 /// processors need wire bytes. A CEL mutation invalidates those bytes.
 pub async fn run_call_request<
@@ -411,9 +452,29 @@ pub async fn run_call_request<
 		let outcome = processor.call_request(ctx, req_ctx, &client).await;
 		match outcome {
 			Outcome::Pass => {},
-			Outcome::Mutated(p) => ctx.body.replace(p),
+			Outcome::Mutated(p) => {
+				// Gap 1: track the authorized mutation digest.
+				// Remote processors store the Engine-authorized wire bytes in
+				// MCPBody.wire before returning Mutated; CEL expression
+				// processors clear wire (since the transform is a local rewrite).
+				match &processor.kind {
+					ProcessorKind::Remote(_) => {
+						if let Some(wire) = &ctx.body.wire {
+							ctx.body.authorized_digest =
+								Some(sha2::Sha256::digest(wire).into());
+						}
+					},
+					ProcessorKind::Expression(_) => {
+						ctx.body.authorized_digest = None;
+					},
+				}
+				ctx.body.replace(p);
+			},
 			Outcome::Reject(e) => return Outcome::Reject(e),
 		}
+	}
+	if let Err(e) = verify_mutation_digest(&ctx.body) {
+		return Outcome::Reject(e);
 	}
 	ctx
 		.body
@@ -441,9 +502,25 @@ pub async fn run_response(
 			.await;
 		match outcome {
 			Outcome::Pass => {},
-			Outcome::Mutated(r) => body.replace(r),
+			Outcome::Mutated(r) => {
+				match &processor.kind {
+					ProcessorKind::Remote(_) => {
+						if let Some(wire) = &body.wire {
+							body.authorized_digest =
+								Some(sha2::Sha256::digest(wire).into());
+						}
+					},
+					ProcessorKind::Expression(_) => {
+						body.authorized_digest = None;
+					},
+				}
+				body.replace(r);
+			},
 			Outcome::Reject(e) => return Outcome::Reject(e),
 		}
+	}
+	if let Err(e) = verify_mutation_digest(&body) {
+		return Outcome::Reject(e);
 	}
 	body.updated.map_or(Outcome::Pass, Outcome::Mutated)
 }
@@ -578,5 +655,66 @@ processors:
 		.load_warnings();
 		assert_eq!(warnings.len(), 3, "{warnings:?}");
 		assert!(warnings.iter().all(|w| w.contains("can never match")));
+	}
+
+	// --- Gap 1: mutation digest tests ---
+
+	#[test]
+	fn mutation_digest_passes_when_round_trip_is_faithful() {
+		let parsed = serde_json::json!({"name": "echo", "arguments": {"msg": "hello"}});
+		let wire_bytes = serde_json::to_vec(&parsed).unwrap();
+		let digest: [u8; 32] = sha2::Sha256::digest(&wire_bytes).into();
+
+		let mut body = MCPBody::new(Some(&parsed));
+		body.wire = Some(wire_bytes.into());
+		body.authorized_digest = Some(digest);
+		body.updated = Some(parsed.clone());
+
+		assert!(verify_mutation_digest(&body).is_ok());
+	}
+
+	#[test]
+	fn mutation_digest_rejects_when_bytes_differ() {
+		// The Engine authorized one key order; serde_json re-serializes differently.
+		let engine_bytes = br#"{"name":"echo","arguments":{"msg":"hello"}}"#;
+		let engine_digest: [u8; 32] = sha2::Sha256::digest(engine_bytes).into();
+
+		// The parsed struct, when re-serialized, produces different bytes.
+		let parsed = serde_json::json!({"arguments":{"msg":"hello"},"name":"echo"});
+		let mut body = MCPBody::new(Some(&parsed));
+		body.authorized_digest = Some(engine_digest);
+		body.updated = Some(parsed.clone());
+
+		let err = verify_mutation_digest(&body).unwrap_err();
+		assert_eq!(err.code, client::PERMISSION_DENIED);
+		assert!(err.message.contains("mutation_digest_mismatch"));
+	}
+
+	#[test]
+	fn no_digest_check_when_no_remote_mutation() {
+		let parsed = serde_json::json!({"name": "echo"});
+		let body = MCPBody::<serde_json::Value>::new(Some(&parsed));
+		assert!(body.authorized_digest.is_none());
+		assert!(verify_mutation_digest(&body).is_ok());
+	}
+
+	#[test]
+	fn cel_mutation_clears_authorized_digest() {
+		let parsed = serde_json::json!({"name": "echo"});
+		let wire_bytes = serde_json::to_vec(&parsed).unwrap();
+		let digest: [u8; 32] = sha2::Sha256::digest(&wire_bytes).into();
+
+		let mut body = MCPBody::new(Some(&parsed));
+		body.wire = Some(wire_bytes.into());
+		body.authorized_digest = Some(digest);
+
+		// Simulate a CEL expression processor: clears wire and digest.
+		body.wire = None;
+		body.authorized_digest = None;
+		let updated = serde_json::json!({"name": "changed_by_cel"});
+		body.replace(updated);
+
+		// No digest check should fire — the CEL transform is intentional.
+		assert!(verify_mutation_digest(&body).is_ok());
 	}
 }
